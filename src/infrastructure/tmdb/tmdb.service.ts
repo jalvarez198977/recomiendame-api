@@ -5,6 +5,32 @@ import https from 'https';
 import { TmdbDetails } from '../dtos/tmdb.types';
 import { firstValueFrom } from 'rxjs';
 
+export interface TmdbCandidate {
+  id: number;
+  title: string;
+  posterUrl?: string | null;
+  mediaType: 'movie' | 'tv';
+  overview?: string;
+  releaseDate?: string;
+  genreIds?: number[];
+  popularity?: number;
+  voteAverage?: number;
+  voteCount?: number;
+  trailerUrl?: string;
+  platforms?: string[];
+}
+
+export interface TmdbDiscoverOptions {
+  mediaType: 'movie' | 'tv';
+  genreIds?: number[];
+  releaseDateGte?: string;
+  releaseDateLte?: string;
+  voteAverageGte?: number;
+  voteCountGte?: number;
+  sortBy?: string;
+  page?: number;
+}
+
 @Injectable()
 export class TmdbService {
   private readonly apiKey: string;
@@ -210,6 +236,174 @@ export class TmdbService {
           mediaType: r.media_type,
         }));
     }
-    
 
+  /**
+   * Búsqueda rápida sin trailers ni plataformas (se enriquecen solo los ganadores).
+   */
+  async searchLight(query: string, limit = 5): Promise<TmdbCandidate[]> {
+    try {
+      const url = `${this.baseUrl}/search/multi`;
+      const { data } = await this.http.axiosRef.get(url, {
+        params: {
+          api_key: this.apiKey,
+          query,
+          language: 'es-ES',
+        },
+        httpsAgent: this.httpsAgent,
+      });
+
+      return (data.results ?? [])
+        .filter((item: any) => item.media_type === 'movie' || item.media_type === 'tv')
+        .slice(0, limit)
+        .map((item: any) => this.mapRawResult(item, item.media_type));
+    } catch (error) {
+      console.error(`Error in searchLight("${query}"):`, error.message);
+      return [];
+    }
+  }
+
+  /**
+   * Descubre películas o series usando /discover de TMDB con filtros reales.
+   */
+  async discover(options: TmdbDiscoverOptions): Promise<TmdbCandidate[]> {
+    try {
+      const { mediaType } = options;
+      const url = `${this.baseUrl}/discover/${mediaType}`;
+
+      const params: Record<string, any> = {
+        api_key: this.apiKey,
+        language: 'es-ES',
+        sort_by: options.sortBy ?? 'popularity.desc',
+        page: options.page ?? 1,
+        include_adult: false,
+      };
+
+      if (options.genreIds && options.genreIds.length > 0) {
+        params.with_genres = options.genreIds.join('|');
+      }
+      if (options.voteAverageGte !== undefined) {
+        params['vote_average.gte'] = options.voteAverageGte;
+      }
+      if (options.voteCountGte !== undefined) {
+        params['vote_count.gte'] = options.voteCountGte;
+      }
+      if (options.releaseDateGte) {
+        params[mediaType === 'movie' ? 'primary_release_date.gte' : 'first_air_date.gte'] =
+          options.releaseDateGte;
+      }
+      if (options.releaseDateLte) {
+        params[mediaType === 'movie' ? 'primary_release_date.lte' : 'first_air_date.lte'] =
+          options.releaseDateLte;
+      }
+
+      const { data } = await this.http.axiosRef.get(url, {
+        params,
+        httpsAgent: this.httpsAgent,
+      });
+
+      return (data.results ?? []).map((item: any) => this.mapRawResult(item, mediaType));
+    } catch (error) {
+      console.error(`Error in discover(${options.mediaType}):`, error.message);
+      return [];
+    }
+  }
+
+  /**
+   * Obtiene recomendaciones colaborativas nativas de TMDB para un ítem dado.
+   */
+  async getTmdbRecommendations(
+    tmdbId: number,
+    mediaType: 'movie' | 'tv',
+    page = 1,
+  ): Promise<TmdbCandidate[]> {
+    try {
+      const url = `${this.baseUrl}/${mediaType}/${tmdbId}/recommendations`;
+      const { data } = await this.http.axiosRef.get(url, {
+        params: {
+          api_key: this.apiKey,
+          language: 'es-ES',
+          page,
+        },
+        httpsAgent: this.httpsAgent,
+      });
+
+      return (data.results ?? []).map((item: any) => this.mapRawResult(item, mediaType));
+    } catch (error) {
+      console.error(`Error in getTmdbRecommendations(${mediaType}/${tmdbId}):`, error.message);
+      return [];
+    }
+  }
+
+  /**
+   * Obtiene múltiples páginas de trending completo (sin necesidad de re-buscar por título).
+   */
+  async getTrendingCandidates(pages = 2): Promise<TmdbCandidate[]> {
+    const all: TmdbCandidate[] = [];
+    for (let page = 1; page <= pages; page++) {
+      try {
+        const url = `${this.baseUrl}/trending/all/week`;
+        const { data } = await this.http.axiosRef.get(url, {
+          params: {
+            api_key: this.apiKey,
+            language: 'es-ES',
+            page,
+          },
+          httpsAgent: this.httpsAgent,
+        });
+
+        const items = (data.results ?? [])
+          .filter((item: any) => item.media_type === 'movie' || item.media_type === 'tv')
+          .map((item: any) => this.mapRawResult(item, item.media_type));
+        all.push(...items);
+      } catch (error) {
+        console.error(`Error in getTrendingCandidates(page=${page}):`, error.message);
+      }
+    }
+    return all;
+  }
+
+  /**
+   * Enriquece únicamente los candidatos ganadores con trailerUrl y platforms.
+   */
+  async enrichMany(items: TmdbCandidate[], concurrency = 5): Promise<TmdbCandidate[]> {
+    const enriched: TmdbCandidate[] = [];
+    for (let i = 0; i < items.length; i += concurrency) {
+      const batch = items.slice(i, i + concurrency);
+      const batchResults = await Promise.all(
+        batch.map(async (item) => {
+          if (item.trailerUrl !== undefined && item.platforms !== undefined) {
+            return item;
+          }
+          const [trailerUrl, platforms] = await Promise.all([
+            item.trailerUrl !== undefined
+              ? Promise.resolve(item.trailerUrl)
+              : this.getTrailerUrl(item.id, item.mediaType),
+            item.platforms !== undefined
+              ? Promise.resolve(item.platforms)
+              : this.getPlatforms(item.id, item.mediaType),
+          ]);
+          return { ...item, trailerUrl, platforms };
+        }),
+      );
+      enriched.push(...batchResults);
+    }
+    return enriched;
+  }
+
+  private mapRawResult(item: any, mediaType: 'movie' | 'tv'): TmdbCandidate {
+    return {
+      id: item.id,
+      title: item.title || item.name,
+      posterUrl: item.poster_path
+        ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
+        : null,
+      mediaType,
+      overview: item.overview || undefined,
+      releaseDate: item.release_date || item.first_air_date || undefined,
+      genreIds: item.genre_ids ?? [],
+      popularity: item.popularity ?? 0,
+      voteAverage: item.vote_average ?? 0,
+      voteCount: item.vote_count ?? 0,
+    };
+  }
 }
